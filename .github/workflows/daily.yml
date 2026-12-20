@@ -127,7 +127,7 @@ jobs:
             local tmp_dir="$RUNNER_TEMP/work-$slug"
             mkdir -p "$archive_dir" "$tmp_dir"
             rm -rf "$cache_dir" "$repo_dir"
-            trap 'rm -rf "$tmp_dir/deploy_key" "$cache_dir" "$repo_dir" "$tmp_dir"' EXIT
+            trap "rm -rf $(printf '%q' "$tmp_dir/deploy_key") $(printf '%q' "$cache_dir") $(printf '%q' "$repo_dir") $(printf '%q' "$tmp_dir")" EXIT
 
             # 1. Locate newest release asset for this jurisdiction (paginated assets API)
             local release_name=""
