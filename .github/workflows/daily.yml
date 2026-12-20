@@ -1,0 +1,360 @@
+# Daily jp-reiki build: in one serial job, fetch what each active prefecture's official D1-Law
+# database changed, rebuild, check fidelity/clean-room/rumdl/drop-guard, store changed caches
+# per jurisdiction in the `cache` release (newest 2 per slug kept), and force-push each
+# prefecture's data repository via its dedicated Deploy Key.
+#
+# Why 1 workflow / 1 serial job:
+# - GitHub Actions `concurrency` only queues 1 pending run and auto-cancels the 3rd+.
+# - A single serial loop guarantees polite, non-overlapping access to `ops-jg.d1-law.com`
+#   across all prefectures, with per-prefecture error isolation and weekday-distributed `--full`.
+name: daily
+
+on:
+  schedule:
+    - cron: "0 19 * * *" # 04:00 JST
+  workflow_dispatch:
+    inputs:
+      jurisdiction:
+        description: Optional single jurisdiction slug to run (empty = all active jurisdictions)
+        type: string
+        required: false
+        default: ""
+      dry_run:
+        description: Fetch, build and check only; store no cache and push nothing
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - .github/workflows/daily.yml
+      - src/archive.rs
+      - config/jurisdictions.json
+
+# One daily job at a time keeps polite spacing against ops-jg.d1-law.com.
+concurrency:
+  group: jp-reiki-daily
+  cancel-in-progress: false
+
+permissions:
+  contents: write # assets of the cache release
+
+env:
+  DRY_RUN: ${{ github.event_name == 'pull_request' || inputs.dry_run == true }}
+  TARGET_JURISDICTION: ${{ inputs.jurisdiction || '' }}
+  GH_TOKEN: ${{ github.token }}
+  BUILDER: ./target/release/jp-reiki-builder
+  # Fail a jurisdiction if main or upcoming would lose more than this share of law files
+  # against what GitHub has now.
+  MAX_DROP_PERCENT: 1
+
+jobs:
+  daily:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build the builder
+        run: cargo build --release --locked
+
+      - name: Restore caches from Actions
+        id: actions-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/archive
+          key: jp-reiki-cache-${{ github.run_id }}
+          restore-keys: jp-reiki-cache-
+
+      - name: Run daily serial loop across jurisdictions
+        id: loop
+        env:
+          HOKKAIDO_REIKI_DEPLOY_KEY: ${{ secrets.HOKKAIDO_REIKI_DEPLOY_KEY }}
+          GUNMA_REIKI_DEPLOY_KEY: ${{ secrets.GUNMA_REIKI_DEPLOY_KEY }}
+          SAITAMA_REIKI_DEPLOY_KEY: ${{ secrets.SAITAMA_REIKI_DEPLOY_KEY }}
+          CHIBA_REIKI_DEPLOY_KEY: ${{ secrets.CHIBA_REIKI_DEPLOY_KEY }}
+          KANAGAWA_REIKI_DEPLOY_KEY: ${{ secrets.KANAGAWA_REIKI_DEPLOY_KEY }}
+          NAGANO_REIKI_DEPLOY_KEY: ${{ secrets.NAGANO_REIKI_DEPLOY_KEY }}
+          GIFU_REIKI_DEPLOY_KEY: ${{ secrets.GIFU_REIKI_DEPLOY_KEY }}
+          AICHI_REIKI_DEPLOY_KEY: ${{ secrets.AICHI_REIKI_DEPLOY_KEY }}
+          MIE_REIKI_DEPLOY_KEY: ${{ secrets.MIE_REIKI_DEPLOY_KEY }}
+          HYOGO_REIKI_DEPLOY_KEY: ${{ secrets.HYOGO_REIKI_DEPLOY_KEY }}
+          HIROSHIMA_REIKI_DEPLOY_KEY: ${{ secrets.HIROSHIMA_REIKI_DEPLOY_KEY }}
+          EHIME_REIKI_DEPLOY_KEY: ${{ secrets.EHIME_REIKI_DEPLOY_KEY }}
+          KOCHI_REIKI_DEPLOY_KEY: ${{ secrets.KOCHI_REIKI_DEPLOY_KEY }}
+          OKINAWA_REIKI_DEPLOY_KEY: ${{ secrets.OKINAWA_REIKI_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/archive
+          dirty_marker="$RUNNER_TEMP/actions_cache_dirty"
+          rm -f "$dirty_marker"
+          gh api meta --jq '.ssh_keys[] | "github.com " + .' > "$RUNNER_TEMP/known_hosts"
+
+          if [ -n "$TARGET_JURISDICTION" ]; then
+            targets=$("$BUILDER" list-jurisdictions --json | jq -c --arg slug "$TARGET_JURISDICTION" '[.[] | select(.slug == $slug)]')
+            if [ "$(echo "$targets" | jq 'length')" -eq 0 ]; then
+              echo "::error::unknown jurisdiction: $TARGET_JURISDICTION"
+              exit 1
+            fi
+          else
+            targets=$("$BUILDER" list-jurisdictions --active-only --json)
+          fi
+
+          count=$(echo "$targets" | jq 'length')
+          echo "Target jurisdictions ($count): $(echo "$targets" | jq -r '.[].slug' | tr '\n' ' ')"
+          if [ "$count" -eq 0 ]; then
+            echo "::error::no active jurisdictions configured"
+            exit 1
+          fi
+
+          today_dow=$(TZ=Asia/Tokyo date +%u)
+          release_id=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/cache" --jq '.id' 2>/dev/null || true)
+          echo "Cache release id: ${release_id:-none}"
+          failed=()
+          succeeded=()
+
+          run_jurisdiction() {
+            local slug="$1"
+            local repo="$2"
+            local secret_name="$3"
+            local full_weekday="$4"
+
+            local archive_dir="$HOME/archive/$slug"
+            local cache_dir="$HOME/.cache/jp-reiki/$slug"
+            local repo_dir="$HOME/work-$slug"
+            local tmp_dir="$RUNNER_TEMP/work-$slug"
+            mkdir -p "$archive_dir" "$tmp_dir"
+            rm -rf "$cache_dir" "$repo_dir"
+            trap 'rm -rf "$tmp_dir/deploy_key" "$cache_dir" "$repo_dir" "$tmp_dir"' EXIT
+
+            # 1. Locate newest release asset for this jurisdiction (paginated assets API)
+            local release_name=""
+            if [ -n "$release_id" ]; then
+              release_name=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases/${release_id}/assets?per_page=100" --jq '.[].name' |
+                grep -E "^${slug}-cache-[0-9TZ]+\.tar\.zst$" | sort | tail -n 1 || true)
+            fi
+            local cached_name
+            cached_name=$(find "$archive_dir" -maxdepth 1 -type f -name "${slug}-cache-*.tar.zst" -printf '%f\n' 2>/dev/null |
+              sort | tail -n 1 || true)
+            echo "[$slug] newest release asset: ${release_name:-none}; actions cache: ${cached_name:-none}"
+
+            local archive=""
+            if [ -n "$cached_name" ] && { [ -z "$release_name" ] || [[ "$cached_name" > "$release_name" || "$cached_name" == "$release_name" ]]; }; then
+              echo "[$slug] restoring from Actions cache: $cached_name"
+              archive="$archive_dir/$cached_name"
+            elif [ -n "$release_name" ]; then
+              echo "[$slug] restoring from Release cache: $release_name"
+              local dl_dir="$tmp_dir/dl"
+              mkdir -p "$dl_dir"
+              gh release download cache -R "$GITHUB_REPOSITORY" -D "$dl_dir" -p "$release_name" -p "$release_name.sha256"
+              (cd "$dl_dir" && sha256sum -c "$release_name.sha256")
+              # Atomic swap: only replace archive_dir after download + SHA-256 verification succeed
+              find "$archive_dir" -mindepth 1 -delete
+              mv "$dl_dir/$release_name" "$archive_dir/$release_name"
+              rm -rf "$dl_dir"
+              archive="$archive_dir/$release_name"
+              touch "$dirty_marker"
+            else
+              echo "::error::[$slug] no cache in Actions cache or Release 'cache'; reseed it (see docs/design.md)"
+              return 1
+            fi
+
+            # 2. Unpack cache and compute pre-fetch raw pack SHA-256 via FIFO (race-free)
+            local before_pack_sha_file="$tmp_dir/before_pack.sha256"
+            local fifo="$tmp_dir/unpack_sha.fifo"
+            mkfifo "$fifo"
+            sha256sum < "$fifo" | cut -d' ' -f1 > "$before_pack_sha_file" &
+            local sha_pid=$!
+            zstd -d --long=31 -c -q "$archive" |
+              tee "$fifo" |
+              "$BUILDER" unpack --jurisdiction "$slug" --cache "$cache_dir"
+            wait "$sha_pid"
+            rm -f "$fifo"
+            local before_pack_sha
+            before_pack_sha=$(cat "$before_pack_sha_file")
+            echo "[$slug] restored pack sha256: $before_pack_sha"
+
+            # 3. Clone data repository and record baseline law counts & commit SHAs
+            git clone -q "https://github.com/${repo}.git" "$repo_dir"
+            touch "$repo_dir/.git/jp-reiki-build"
+
+            local laws_main_before=0 laws_upcoming_before=0
+            local origin_main_sha="" origin_upcoming_sha=""
+            if git -C "$repo_dir" rev-parse --verify origin/main >/dev/null 2>&1; then
+              laws_main_before=$(git -C "$repo_dir" ls-tree -r --name-only origin/main -- laws | wc -l)
+              origin_main_sha=$(git -C "$repo_dir" rev-parse origin/main)
+            fi
+            if git -C "$repo_dir" rev-parse --verify origin/upcoming >/dev/null 2>&1; then
+              laws_upcoming_before=$(git -C "$repo_dir" ls-tree -r --name-only origin/upcoming -- laws | wc -l)
+              origin_upcoming_sha=$(git -C "$repo_dir" rev-parse origin/upcoming)
+            fi
+
+            # 4. Fetch (weekday-distributed --full)
+            local full_flag=""
+            if [ "$today_dow" = "$full_weekday" ]; then
+              full_flag="--full"
+              echo "[$slug] JST weekday $today_dow matches full_weekday=$full_weekday: running --full"
+            fi
+            local fetch_log="$tmp_dir/fetch.log"
+            "$BUILDER" fetch --jurisdiction "$slug" --cache "$cache_dir" $full_flag | tee "$fetch_log"
+            local fetch_stats
+            fetch_stats=$(tail -n 1 "$fetch_log")
+            local fetched_laws fetched_upcoming changed_laws repealed_detected fetch_failures
+            fetched_laws=$(echo "$fetch_stats" | jq -r '.fetched_laws // 0')
+            fetched_upcoming=$(echo "$fetch_stats" | jq -r '.fetched_upcoming // 0')
+            changed_laws=$(echo "$fetch_stats" | jq -r '.changed_laws // 0')
+            repealed_detected=$(echo "$fetch_stats" | jq -r '.repealed_detected // 0')
+            fetch_failures=$(echo "$fetch_stats" | jq -r '.failures // 0')
+            echo "[$slug] fetch stats: fetched=$fetched_laws upcoming=$fetched_upcoming changed=$changed_laws repealed=$repealed_detected failures=$fetch_failures"
+            if [ "$fetch_failures" -gt 0 ]; then
+              echo "::error::[$slug] fetch recorded $fetch_failures failure(s)"
+              return 1
+            fi
+
+            # 5. Build
+            "$BUILDER" build --jurisdiction "$slug" --cache "$cache_dir" --out "$repo_dir"
+
+            # 6. Check law counts against GitHub (MAX_DROP_PERCENT guard)
+            local laws_main_after laws_upcoming_after
+            laws_main_after=$(git -C "$repo_dir" ls-tree -r --name-only main -- laws | wc -l)
+            laws_upcoming_after=$(git -C "$repo_dir" ls-tree -r --name-only upcoming -- laws | wc -l)
+            local floor_main floor_upcoming
+            floor_main=$(( laws_main_before - laws_main_before * MAX_DROP_PERCENT / 100 ))
+            floor_upcoming=$(( laws_upcoming_before - laws_upcoming_before * MAX_DROP_PERCENT / 100 ))
+            echo "[$slug] main: $laws_main_before on GitHub, $laws_main_after built, floor $floor_main"
+            echo "[$slug] upcoming: $laws_upcoming_before on GitHub, $laws_upcoming_after built, floor $floor_upcoming"
+            if [ "$laws_main_after" -lt "$floor_main" ]; then
+              echo "::error::[$slug] main would drop from $laws_main_before to $laws_main_after law files"
+              return 1
+            fi
+            if [ "$laws_upcoming_after" -lt "$floor_upcoming" ]; then
+              echo "::error::[$slug] upcoming would drop from $laws_upcoming_before to $laws_upcoming_after law files"
+              return 1
+            fi
+
+            local built_main_sha built_upcoming_sha
+            built_main_sha=$(git -C "$repo_dir" rev-parse main)
+            built_upcoming_sha=$(git -C "$repo_dir" rev-parse upcoming)
+            local repo_changed=true
+            if [ "$built_main_sha" = "$origin_main_sha" ] && [ "$built_upcoming_sha" = "$origin_upcoming_sha" ]; then
+              repo_changed=false
+            fi
+
+            # 7. Store cache in Release ONLY when substantive cache/repo changes occurred
+            if [ "$DRY_RUN" != "true" ]; then
+              local skip_release_upload=false
+              if [ -n "$release_name" ] && [ "$repo_changed" = "false" ] &&
+                 [ "$changed_laws" -eq 0 ] && [ "$repealed_detected" -eq 0 ]; then
+                skip_release_upload=true
+                echo "[$slug] no law or commit changes (changed=$changed_laws, main=$built_main_sha, upcoming=$built_upcoming_sha); skipping Release cache re-upload and pruning"
+              fi
+
+              if [ "$skip_release_upload" = "false" ]; then
+                if [ -z "$release_id" ]; then
+                  echo "::error::[$slug] GitHub Release 'cache' not found; create it before uploading"
+                  return 1
+                fi
+                local new_name="${slug}-cache-$(date -u +%Y%m%dT%H%M%SZ).tar.zst"
+                local after_pack_sha_file="$tmp_dir/after_pack.sha256"
+                local pack_fifo="$tmp_dir/pack_sha.fifo"
+                mkfifo "$pack_fifo"
+                sha256sum < "$pack_fifo" | cut -d' ' -f1 > "$after_pack_sha_file" &
+                local pack_sha_pid=$!
+                "$BUILDER" pack --jurisdiction "$slug" --cache "$cache_dir" |
+                  tee "$pack_fifo" |
+                  zstd -3 --long=31 -T0 -q -o "$tmp_dir/$new_name"
+                wait "$pack_sha_pid"
+                rm -f "$pack_fifo"
+                local after_pack_sha
+                after_pack_sha=$(cat "$after_pack_sha_file")
+                echo "[$slug] new pack sha256: $after_pack_sha"
+
+                if [ -n "$release_name" ] && [ "$after_pack_sha" = "$before_pack_sha" ] && [ "$repo_changed" = "false" ]; then
+                  echo "[$slug] pack SHA-256 unchanged ($after_pack_sha); skipping Release cache re-upload and pruning"
+                  rm -f "$tmp_dir/$new_name"
+                else
+                  (
+                    cd "$tmp_dir"
+                    sha256sum "$new_name" > "$new_name.sha256"
+                    local sha size got
+                    sha=$(cut -d' ' -f1 "$new_name.sha256")
+                    size=$(stat -c %s "$new_name")
+                    echo "[$slug] uploading $new_name: $size bytes, sha256 $sha"
+                    gh release upload cache -R "$GITHUB_REPOSITORY" "$new_name" "$new_name.sha256"
+                    got=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases/${release_id}/assets?per_page=100" \
+                      --jq ".[] | select(.name == \"$new_name\") | [.state, .size, .digest] | @tsv")
+                    if [ "$got" != "$(printf 'uploaded\t%s\tsha256:%s' "$size" "$sha")" ]; then
+                      echo "::error::[$slug] uploaded asset does not match: $got"
+                      exit 1
+                    fi
+                    rm -f "$new_name.sha256"
+                  )
+                  find "$archive_dir" -mindepth 1 -delete
+                  mv "$tmp_dir/$new_name" "$archive_dir/$new_name"
+                  touch "$dirty_marker"
+
+                  # Prune old assets for THIS jurisdiction only (keep newest 2, paginated)
+                  gh api --paginate "repos/$GITHUB_REPOSITORY/releases/${release_id}/assets?per_page=100" --jq '.[].name' |
+                    grep -E "^${slug}-cache-[0-9TZ]+\.tar\.zst$" | sort -r | tail -n +3 |
+                    while read -r old; do
+                      echo "[$slug] deleting old asset $old"
+                      gh release delete-asset cache -R "$GITHUB_REPOSITORY" "$old" -y
+                      gh release delete-asset cache -R "$GITHUB_REPOSITORY" "$old.sha256" -y || true
+                    done
+                fi
+              fi
+
+              # 8. Push data repository via per-jurisdiction Deploy Key
+              local deploy_key="${!secret_name:-}"
+              if [ -z "$deploy_key" ]; then
+                echo "::error::[$slug] secret $secret_name is not set"
+                return 1
+              fi
+              local key_file="$tmp_dir/deploy_key"
+              (umask 077 && printf '%s\n' "$deploy_key" > "$key_file")
+              GIT_SSH_COMMAND="ssh -i $key_file -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts" \
+                git -C "$repo_dir" push -f "git@github.com:${repo}.git" main upcoming
+              rm -f "$key_file"
+              echo "[$slug] pushed main=$built_main_sha upcoming=$built_upcoming_sha"
+            else
+              echo "[$slug] DRY_RUN=true: skipping Release cache store and git push"
+            fi
+          }
+
+          while IFS=$'\t' read -r slug repo secret_name full_weekday; do
+            echo "::group::Jurisdiction: $slug ($repo)"
+            set +e
+            (
+              set -euo pipefail
+              run_jurisdiction "$slug" "$repo" "$secret_name" "$full_weekday"
+            )
+            rc=$?
+            set -e
+            if [ "$rc" -eq 0 ]; then
+              succeeded+=("$slug")
+            else
+              failed+=("$slug")
+              echo "::error::Jurisdiction $slug failed (exit $rc); continuing remaining jurisdictions"
+            fi
+            echo "::endgroup::"
+          done < <(echo "$targets" | jq -r '.[] | [.slug, .repo, .deploy_key_secret, (.full_weekday|tostring)] | @tsv')
+
+          if [ -f "$dirty_marker" ]; then
+            echo "actions_cache_dirty=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "actions_cache_dirty=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Succeeded (${#succeeded[@]}): ${succeeded[*]:-none}"
+          echo "Failed (${#failed[@]}): ${failed[*]:-none}"
+          if [ "${#failed[@]}" -gt 0 ]; then
+            exit 1
+          fi
+
+      - name: Save caches to Actions
+        if: (success() || failure()) && env.DRY_RUN != 'true' && steps.loop.outputs.actions_cache_dirty == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/archive
+          key: jp-reiki-cache-${{ github.run_id }}
