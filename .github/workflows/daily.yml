@@ -11,7 +11,7 @@ name: daily
 
 on:
   schedule:
-    - cron: "0 19 * * *" # 04:00 JST
+    - cron: "37 19 * * *" # 04:37 JST (staggered off :00 and off hyogo-reiki-builder)
   workflow_dispatch:
     inputs:
       jurisdiction:

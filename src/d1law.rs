@@ -370,7 +370,12 @@ impl D1LawClient {
         for attempt in 0..4 {
             self.sleep_politely();
             match self.http.get(&url).query(params).send() {
-                Ok(resp) if resp.status().is_success() => return Ok(resp.text()?),
+                Ok(resp) if resp.status().is_success() => match resp.text() {
+                    Ok(body) => return Ok(body),
+                    Err(e) => {
+                        last_err = Some(e.into());
+                    }
+                },
                 Ok(resp) => {
                     last_err = Some(anyhow!("HTTP {} for GET {url}", resp.status()));
                 }
@@ -400,7 +405,12 @@ impl D1LawClient {
                     .header("X-Requested-With", "XMLHttpRequest");
             }
             match req.send() {
-                Ok(resp) if resp.status().is_success() => return Ok(resp.text()?),
+                Ok(resp) if resp.status().is_success() => match resp.text() {
+                    Ok(body) => return Ok(body),
+                    Err(e) => {
+                        last_err = Some(e.into());
+                    }
+                },
                 Ok(resp) => {
                     last_err = Some(anyhow!("HTTP {} for POST {url}", resp.status()));
                 }
@@ -623,5 +633,80 @@ impl D1LawClient {
             rows = parse_amendment_history_html(&html);
         }
         Ok(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn spawn_flaky_body_server(expected_body: &'static str) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_bg = Arc::clone(&calls);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let mut stream = stream.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let idx = calls_bg.fetch_add(1, Ordering::SeqCst);
+                if idx == 0 {
+                    // Send HTTP 200 headers promising a longer body, then stall past client timeout.
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 100\r\nConnection: close\r\n\r\npart",
+                    );
+                    let _ = stream.flush();
+                    std::thread::sleep(Duration::from_millis(1200));
+                } else {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        expected_body.len(),
+                        expected_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            }
+        });
+        (format!("http://{addr}"), calls)
+    }
+
+    fn test_client(base_url: String) -> D1LawClient {
+        D1LawClient {
+            http: HttpClient::builder()
+                .timeout(Duration::from_millis(500))
+                .build()
+                .unwrap(),
+            base_url,
+            jctcd: "TEST".to_string(),
+            delay: Duration::from_millis(0),
+            last_req: Mutex::new(None),
+            session_ready: Mutex::new(true),
+        }
+    }
+
+    #[test]
+    fn get_text_retries_on_response_body_timeout() {
+        let (base_url, calls) = spawn_flaky_body_server("ok-get");
+        let client = test_client(base_url);
+        let body = client.get_text("/test", &[]).unwrap();
+        assert_eq!(body, "ok-get");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn post_form_text_retries_on_response_body_timeout() {
+        let (base_url, calls) = spawn_flaky_body_server("ok-post");
+        let client = test_client(base_url);
+        let body = client
+            .post_form_text("/test", &[("k".to_string(), "v".to_string())], false)
+            .unwrap();
+        assert_eq!(body, "ok-post");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }
